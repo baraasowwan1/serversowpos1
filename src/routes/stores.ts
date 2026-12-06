@@ -17,8 +17,43 @@ import { Store, User, Plan } from "../models/index";
 import { authMiddleware, superAdminOnly, AuthRequest } from "../middleware/auth";
 import { logAudit } from "./audit";
 
+import { issueOfflineLicense, offlinePublicKey } from '../services/offlineLicense';
+
 const router = Router();
 router.use(authMiddleware, superAdminOnly);
+
+router.get('/offline/public-key', (_req, res) => {
+  try { return res.json(offlinePublicKey()); }
+  catch { return res.status(503).json({ error: 'OFFLINE_SIGNING_NOT_CONFIGURED' }); }
+});
+
+router.post('/:id/offline-license', async (req: AuthRequest, res: Response) => {
+  try {
+    const store = await Store.findById(req.params.id);
+    if (!store) return res.status(404).json({ error: 'STORE_NOT_FOUND' });
+    if (!['offline', 'hybrid'].includes(store.operatingMode || 'online')) return res.status(409).json({ error: 'OFFLINE_MODE_REQUIRED' });
+    if (store.status === 'suspended') return res.status(403).json({ error: 'STORE_SUSPENDED' });
+    const license = issueOfflineLicense(store, req.body);
+    store.offlineDevices = req.body.deviceIds.map((deviceId: string) => ({ deviceId, registeredAt: store.offlineDevices?.find(d => d.deviceId === deviceId)?.registeredAt || new Date() }));
+    store.offlineLicenseIssuedAt = new Date();
+    await store.save();
+    logAudit({ req, action: 'إصدار ترخيص محلي', category: 'store', target: String(store._id) });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(license);
+  } catch (error) {
+    const code = (error as Error).message;
+    return res.status(code === 'OFFLINE_SIGNING_NOT_CONFIGURED' ? 503 : 400).json({ error: code === 'OFFLINE_SIGNING_NOT_CONFIGURED' ? code : 'INVALID_LICENSE_REQUEST' });
+  }
+});
+
+router.get('/:id/offline-devices', async (req: AuthRequest, res: Response) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'INVALID_STORE_ID' });
+  try {
+    const store = await Store.findById(req.params.id).select('offlineDevices offlineDeviceLimit offlineLicenseIssuedAt');
+    if (!store) return res.status(404).json({ error: 'STORE_NOT_FOUND' });
+    return res.json({ devices: store.offlineDevices || [], limit: store.offlineDeviceLimit || 1, lastIssuedAt: store.offlineLicenseIssuedAt || null });
+  } catch { return res.status(500).json({ error: 'DEVICE_LIST_FAILED' }); }
+});
 
 // ── GET /api/stores/all-users — SA يجلب جميع مستخدمي كل المتاجر ─────────────
 router.get("/all-users", async (req: Request, res: Response) => {
@@ -83,7 +118,8 @@ router.get("/", async (_req: Request, res: Response) => {
 // هذا هو الـ endpoint الرئيسي — يحفظ في MongoDB دائماً
 router.post("/", async (req: Request, res: Response) => {
   try {
-    const { nameAr, nameEn, category, owner, email, phone, city, plan, taxNo } = req.body;
+    const { nameAr, nameEn, category, owner, email, phone, city, plan, taxNo, operatingMode = 'online' } = req.body;
+    if (!['online','offline','hybrid'].includes(operatingMode)) return res.status(400).json({ error: 'INVALID_OPERATING_MODE' });
 
     if (!nameAr || !email || !owner || !category) {
       return res.status(400).json({ error: "اسم المتجر، البريد، اسم المالك، والفئة مطلوبة" });
@@ -108,6 +144,7 @@ router.post("/", async (req: Request, res: Response) => {
     // 1. إنشاء المتجر في MongoDB
     const store = await Store.create({
       nameAr,
+      operatingMode,
       nameEn: nameEn || nameAr,
       category,
       owner,
@@ -162,11 +199,16 @@ router.get("/:id", async (req: Request, res: Response) => {
 // ── PUT /api/stores/:id — تعديل متجر ─────────────────────────────────────────
 router.put("/:id", async (req: Request, res: Response) => {
   try {
-    const allowed = ["nameAr","nameEn","owner","phone","city","plan","status","taxNo","expiresAt","vatRate","language","sidebarFeatures"];
+    if (req.body.operatingMode !== undefined) {
+      if (!['online','offline','hybrid'].includes(req.body.operatingMode)) return res.status(400).json({ error: 'INVALID_OPERATING_MODE' });
+      const current = await Store.findById(req.params['id']);
+      if (current?.operatingMode === 'offline' && req.body.operatingMode !== 'offline') return res.status(409).json({ error: 'MIGRATION_VERIFICATION_REQUIRED' });
+    }
+    const allowed = ["nameAr","nameEn","owner","phone","city","plan","status","taxNo","expiresAt","vatRate","language","sidebarFeatures","operatingMode","offlineDeviceLimit"];
     const updates = Object.fromEntries(
       Object.entries(req.body).filter(([k]) => allowed.includes(k))
     );
-    const store = await Store.findByIdAndUpdate(req.params["id"], updates, { new: true });
+    const store = await Store.findByIdAndUpdate(req.params["id"], updates, { new: true, runValidators: true });
     if (!store) return res.status(404).json({ error: "المتجر غير موجود" });
     return res.json({ ...store.toObject(), id: store._id.toString() });
   } catch (err) {
@@ -191,7 +233,7 @@ router.post("/:id/reset-password", async (req: Request, res: Response) => {
       ? { $or: [{ storeId: storeObjId }, { storeId: rawId }], role: "owner" }
       : { storeId: rawId, role: "owner" };
 
-    const updated = await User.findOneAndUpdate(query, { password: newHash }, { new: true });
+    const updated = await User.findOneAndUpdate(query, { password: newHash }, { new: true, runValidators: true });
 
     if (!updated) {
       // Debug: check if any user exists for this store (not just owner)

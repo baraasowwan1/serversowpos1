@@ -28,8 +28,16 @@ export interface IStore extends Document {
   // Sidebar feature visibility (set by SA per store)
   sidebarFeatures?: ISidebarFeatures;
   openFoodFactsEnabled?: boolean;
+  operatingMode?: 'online' | 'offline' | 'hybrid';
+  offlineDeviceLimit?: number;
+  offlineDevices?: { deviceId: string; registeredAt: Date }[];
+  offlineLicenseIssuedAt?: Date;
 }
 const StoreSchema = new Schema<IStore>({
+  operatingMode: { type: String, enum: ['online', 'offline', 'hybrid'], default: 'online' },
+  offlineDeviceLimit: { type: Number, min: 1, max: 100, default: 1 },
+  offlineDevices: { type: [{ deviceId: String, registeredAt: Date }], default: [] },
+  offlineLicenseIssuedAt: { type: Date },
   nameAr:   { type: String, required: true },
   nameEn:   { type: String, default: "" },
   category: { type: String, required: true, enum: ["supermarket","clothing","cafe","electronics","barber","print_shop","flower_shop"] },
