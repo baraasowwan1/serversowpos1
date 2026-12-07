@@ -218,53 +218,67 @@ router.post("/bulk-import", ownerOnly, async (req: AuthRequest, res: Response) =
     if (!Array.isArray(rows) || rows.length === 0) return errRes(res, req, 400, "EMPTY_IMPORT", "لا توجد بيانات للاستيراد");
     if (rows.length > 10000) return errRes(res, req, 400, "TOO_MANY_ROWS", "الحد الأقصى 10,000 منتج في الاستيراد الواحد");
 
+    // Validate the entire batch before opening a transaction. Omitted values stay omitted.
+    const normalized = rows.map(row => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("INVALID_PRODUCT");
+      const patch: Record<string, string | number> = {};
+      for (const field of ["nameAr", "nameEn", "barcode", "sku", "category", "unit", "brand"] as const) {
+        const value = row[field];
+        if (value !== undefined) {
+          if (typeof value !== "string" || value.length > 500) throw new Error("INVALID_PRODUCT_TEXT");
+          patch[field] = value.trim();
+        }
+      }
+      if (!patch.nameAr) throw new Error("PRODUCT_NAME_REQUIRED");
+      for (const field of ["costPrice", "sellPrice", "stock", "minStock", "taxRate"] as const) {
+        const value = row[field];
+        if (value !== undefined) {
+          if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > (field === "taxRate" ? 100 : 1e9)) throw new Error("INVALID_NUMBER");
+          patch[field] = value;
+        }
+      }
+      if (patch.sellPrice === undefined) throw new Error("PRODUCT_PRICE_REQUIRED");
+      return patch;
+    });
     let added = 0, updated = 0, skipped = 0;
     const errors: string[] = [];
-
-    for (const row of rows) {
-      const nameAr = (row.nameAr || "").trim();
-      if (!nameAr) { skipped++; continue; }
-      try {
-        const filter: Record<string, unknown> = { storeId };
-        if (row.barcode) filter["barcode"] = row.barcode;
-        else if (row.sku) filter["sku"] = row.sku;
-        else filter["nameAr"] = nameAr;
-
-        const existing = await Product.findOne(filter);
-        if (existing && updateExisting) {
-          await Product.findByIdAndUpdate(existing._id, {
-            nameAr, nameEn: row.nameEn, sku: row.sku,
-            category: row.category, costPrice: Number(row.costPrice) || 0,
-            sellPrice: Number(row.sellPrice) || 0,
-            stock: Number(row.stock) || 0,
-            minStock: Number(row.minStock) || 0,
-            unit: row.unit || "قطعة",
-            taxRate: Number(row.taxRate) || 0,
-            brand: row.brand || "",
-          });
-          updated++;
-        } else if (!existing) {
-          await Product.create({
-            storeId, nameAr, nameEn: row.nameEn, barcode: row.barcode, sku: row.sku,
-            category: row.category || "عام",
-            costPrice: Number(row.costPrice) || 0,
-            sellPrice: Number(row.sellPrice) || 0,
-            stock: Number(row.stock) || 0,
-            minStock: Number(row.minStock) || 0,
-            unit: row.unit || "قطعة",
-            taxRate: Number(row.taxRate) || 0,
-            brand: row.brand || "",
-            isActive: true,
-            createdBy: req.userId || undefined,
-          });
-          added++;
-        } else {
-          skipped++;
+    const session = await Product.startSession();
+    try {
+      await session.withTransaction(async () => {
+        added = 0; updated = 0; skipped = 0;
+        const existing = await Product.find({ storeId, isActive: { $ne: false } }).session(session).lean();
+        const indexes: Record<string, Map<string, Set<string>>> = { barcode: new Map(), sku: new Map(), nameAr: new Map() };
+        for (const product of existing) for (const field of ["barcode", "sku", "nameAr"] as const) {
+          if (!product[field]) continue;
+          const ids = indexes[field].get(product[field]) || new Set<string>();
+          ids.add(String(product._id)); indexes[field].set(product[field], ids);
         }
-      } catch (rowErr) {
-        errors.push(`${nameAr}: ${(rowErr as Error).message}`);
-      }
-    }
+        const touched = new Set<string>();
+        const fileKeys = new Set<string>();
+        const operations = [];
+        for (const patch of normalized) {
+          const field = patch.barcode ? "barcode" : patch.sku ? "sku" : "nameAr";
+          const key = field + ":" + patch[field];
+          if (fileKeys.has(key)) throw new Error("DUPLICATE_IMPORT_PRODUCT");
+          fileKeys.add(key);
+          const matches = indexes[field].get(String(patch[field]));
+          if (matches && matches.size > 1) throw new Error("AMBIGUOUS_IMPORT_PRODUCT");
+          const id = matches?.values().next().value;
+          if (id && touched.has(id)) throw new Error("DUPLICATE_IMPORT_PRODUCT");
+          if (id) {
+            touched.add(id);
+            if (!updateExisting) { skipped++; continue; }
+            operations.push({ updateOne: { filter: { _id: id, storeId }, update: { $set: patch } } });
+            updated++;
+          } else {
+            // Null explicitly records an unknown purchase cost rather than inventing zero.
+            operations.push({ insertOne: { document: { ...patch, storeId, costPrice: patch.costPrice ?? null, isActive: true, createdBy: req.userId || undefined } } });
+            added++;
+          }
+        }
+        if (operations.length) await Product.bulkWrite(operations, { session, ordered: true });
+      });
+    } finally { await session.endSession(); }
 
     logAudit({ req, action: "استيراد منتجات", category: "product", details: { added, updated, skipped } });
     res.json({ success: true, data: { added, updated, skipped, errors: errors.slice(0, 20) } });

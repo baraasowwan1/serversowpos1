@@ -5,6 +5,7 @@
  * Import and call these from routes — never duplicate the logic.
  */
 import { ClientSession } from "mongoose";
+import { isManualProductId } from '../shared/manualSales';
 import { Product, Sale, Store } from "../models/index";
 
 export interface RuleError {
@@ -33,6 +34,7 @@ export async function validateStock(
 ): Promise<RuleError[]> {
   const errors: RuleError[] = [];
   for (const item of items) {
+    if (isManualProductId(item.productId)) continue;
     const product = await Product.findOne(
       { _id: item.productId, storeId },
       { session }
@@ -66,6 +68,7 @@ export async function deductStock(
   session?: ClientSession
 ): Promise<void> {
   for (const item of items) {
+    if (isManualProductId(item.productId)) continue;
     const updated = await Product.findOneAndUpdate(
       { _id: item.productId, storeId, stock: { $gte: item.qty } },
       { $inc: { stock: -item.qty } },
@@ -101,6 +104,7 @@ export async function restoreStock(
   session?: ClientSession
 ): Promise<void> {
   for (const item of items) {
+    if (isManualProductId(item.productId)) continue;
     await Product.findOneAndUpdate(
       { _id: item.productId, storeId },
       { $inc: { stock: item.qty } },
